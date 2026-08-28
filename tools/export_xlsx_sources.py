@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
+import re
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from pathlib import Path
 from typing import Any
@@ -21,6 +23,7 @@ LEGACY_DIMENSION_FIELDS = {
     for millimetre_aliases, centimetre_aliases, inch_aliases in DIMENSION_ALIASES.values()
     for alias in (*centimetre_aliases, *inch_aliases)
 }
+UNAVAILABLE_SIZES = {"无可用尺码", "数据不全"}
 
 
 def clean(value: Any) -> str:
@@ -191,6 +194,16 @@ def normalize_match_rows(source: str, rows: list[dict[str, str]]) -> list[dict[s
         for field in ("T-MM", "自动长度余量", "长度余量", "相差数值"):
             if clean(row.get(field)):
                 values[field] = rounded_integer(row[field], measurement_factor if field != "T-MM" else "1")
+        auto_size = clean(row.get("自动尺码"))
+        auto_margin = clean(row.get("自动长度余量"))
+        if (
+            not clean(row.get("长度余量"))
+            and size
+            and size not in UNAVAILABLE_SIZES
+            and size == auto_size
+            and auto_margin
+        ):
+            values["长度余量"] = rounded_integer(auto_margin, measurement_factor)
         values["CONST"] = clean(row.get("结构")) or clean(row.get("分类"))
         values["TYPE"] = clean(row.get("结构")) or clean(row.get("分类"))
         values["SIZE"] = size
@@ -207,13 +220,6 @@ def normalize_match_rows(source: str, rows: list[dict[str, str]]) -> list[dict[s
                 "type": values["TYPE"],
                 "size": size,
                 "values": values,
-                "title": " ".join(part for part in [clean(row.get("MAKE")), clean(row.get("MODEL"))] if part),
-                "description": "",
-                "searchText": " ".join(clean(value) for value in values.values()),
-                "directory": source,
-                "source": source,
-                "sourceTags": [source.lower()],
-                "file": "",
             }
         )
     return normalized
@@ -236,6 +242,91 @@ def write_json(path: Path, payload: Any) -> None:
     path.write_text(json.dumps(payload, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
 
 
+def slug(value: Any, fallback: str) -> str:
+    normalized = re.sub(r"[^\w.-]+", "-", clean(value).casefold(), flags=re.UNICODE).strip("-._")
+    return normalized or fallback
+
+
+def payload_digest(payload: Any) -> str:
+    serialized = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(serialized).hexdigest()[:12]
+
+
+def make_file_name(
+    source_index: int,
+    source_name: str,
+    make_index: int,
+    make_name: str,
+    payload: dict[str, Any],
+) -> str:
+    return (
+        f"size-match-{source_index:03d}-{slug(source_name, 'source')}-"
+        f"{make_index:03d}-{slug(make_name, 'unknown')}-{payload_digest(payload)}.json"
+    )
+
+
+def write_match_payloads(path: Path, columns: list[str], sources: list[dict[str, Any]]) -> dict[str, Any]:
+    """Write a small manifest plus content-addressed JSON shards per source and make."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    for stale_path in path.parent.glob(f"{path.stem}-*.json"):
+        stale_path.unlink()
+
+    manifest_sources: list[dict[str, Any]] = []
+    for source_index, source in enumerate(sources, start=1):
+        source_metadata = {
+            key: value
+            for key, value in source.items()
+            if key != "records"
+        }
+        records_by_make: dict[str, tuple[str, list[dict[str, Any]]]] = {}
+        for record in source.get("records") or []:
+            make_name = clean(record.get("make"))
+            make_key = make_name.casefold()
+            if make_key not in records_by_make:
+                records_by_make[make_key] = (make_name, [])
+            records_by_make[make_key][1].append(record)
+
+        make_groups: list[dict[str, Any]] = []
+        ordered_groups = sorted(records_by_make.values(), key=lambda item: item[0].casefold())
+        for make_index, (make_name, records) in enumerate(ordered_groups, start=1):
+            shard = {
+                **source_metadata,
+                "make": make_name,
+                "records": records,
+            }
+            records_path = make_file_name(
+                source_index,
+                clean(source.get("name")),
+                make_index,
+                make_name,
+                shard,
+            )
+            write_json(path.parent / records_path, shard)
+            make_groups.append(
+                {
+                    "make": make_name,
+                    "records_path": records_path,
+                    "record_count": len(records),
+                }
+            )
+
+        manifest_sources.append(
+            source_metadata
+            | {
+                "record_count": len(source.get("records") or []),
+                "make_groups": make_groups,
+            }
+        )
+
+    manifest = {
+        "format_version": 3,
+        "columns": columns,
+        "sources": manifest_sources,
+    }
+    write_json(path, manifest)
+    return manifest
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Export frontend query JSON from an Excel workbook.")
     parser.add_argument("--xlsx-source", type=Path, help="Workbook to export. Defaults to excel_source.path in the YAML config.")
@@ -254,7 +345,7 @@ def main() -> None:
     )
     write_json(ROOT / reference_config["data_path"], normalize_size_reference(ref_headers, ref_rows))
 
-    match_payload = {"columns": [], "sources": []}
+    match_sources: list[dict[str, Any]] = []
     all_columns: list[str] = []
     for source in config["match_sources"]:
         headers, rows = worksheet_rows(workbook, source["sheet"], int(source.get("header_row", "1")))
@@ -265,7 +356,7 @@ def main() -> None:
         for column in columns:
             if column not in all_columns:
                 all_columns.append(column)
-        match_payload["sources"].append(
+        match_sources.append(
             {
                 "name": source["name"],
                 "label": source.get("label", source["name"]),
@@ -274,8 +365,7 @@ def main() -> None:
                 "records": records,
             }
         )
-    match_payload["columns"] = all_columns
-    write_json(ROOT / source_config["match_data_path"], match_payload)
+    write_match_payloads(ROOT / source_config["match_data_path"], all_columns, match_sources)
 
 
 if __name__ == "__main__":

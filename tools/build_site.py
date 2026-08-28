@@ -4,6 +4,8 @@ import json
 import shutil
 from pathlib import Path
 
+from validate_generated_data import validate_generated_data
+
 
 ROOT = Path(__file__).resolve().parents[1]
 SITE = ROOT / "_site"
@@ -63,6 +65,7 @@ def inject_chart_directories(page_path: Path, directories: list[dict[str, object
 
 
 def main() -> None:
+    validate_generated_data(ROOT)
     if SITE.exists():
         shutil.rmtree(SITE)
     SITE.mkdir(parents=True)

@@ -45,6 +45,8 @@
   const directoryIndexes = new Map();
   const directoryMetadata = new Map();
   const tsvIndexes = new Map();
+  const configuredMatchIndexPromises = new Map();
+  let configuredMatchManifestPromise = null;
   const sizeReferenceIndex = new Map();
   const sizeReferenceOrder = new Map();
   const defaultSourceFilter = "ALL";
@@ -72,9 +74,11 @@
     sortField: "",
     sortDirection: "asc",
     status: "idle",
-    message: ""
+    message: "",
+    availableMakes: [],
+    requiresMakeSelection: false
   };
-  const resultRenderLimit = 200;
+  const maxResultPageSize = 500;
   let searchLoadToken = 0;
   let frameSearchTimer = 0;
   let headerFilterCloseTimer = 0;
@@ -262,6 +266,16 @@
             </label>
             <button class="search-reset" type="button">Reset</button>
           </div>
+          <div class="lazy-load-scope">
+            <label>
+              <span>MAKE · 按需加载</span>
+              <select class="search-select" data-lazy-make ${searchState.status === "loading" || !searchState.availableMakes.length ? "disabled" : ""}>
+                <option value="">请选择品牌</option>
+                ${searchState.availableMakes.map((make) => `<option value="${escapeHtml(make)}"${searchState.selectedMake === make ? " selected" : ""}>${escapeHtml(make)}</option>`).join("")}
+              </select>
+            </label>
+            <p>只下载所选品牌的数据；切换来源或品牌时复用已缓存分片。</p>
+          </div>
           <div class="search-summary" role="status"></div>
           <div class="active-filter-chips" aria-label="Active filters"></div>
           <div class="search-results"></div>
@@ -447,15 +461,40 @@
       button.addEventListener("click", () => {
         searchState.selectedSource = button.dataset.sidebarSource || "";
         searchState.selectedMake = "";
+        searchState.availableMakes = [];
+        searchState.requiresMakeSelection = false;
         searchState.selectedModel = "";
         searchState.selectedYear = "";
         searchState.selectedConstruct = "";
         searchState.selectedCab = "";
         searchState.selectedBed = "";
+        searchState.columnFilters = {};
+        searchState.openFilter = "";
+        searchState.sortField = "";
+        searchState.sortDirection = "asc";
         searchState.resultPage = 1;
         render();
       });
     });
+
+    const lazyMakeSelect = app.querySelector("[data-lazy-make]");
+    if (lazyMakeSelect) {
+      lazyMakeSelect.addEventListener("change", () => {
+        searchState.selectedMake = lazyMakeSelect.value;
+        searchState.selectedModel = "";
+        searchState.selectedYear = "";
+        searchState.selectedConstruct = "";
+        searchState.selectedCab = "";
+        searchState.selectedBed = "";
+        searchState.columnFilters = {};
+        searchState.openFilter = "";
+        searchState.sortField = "";
+        searchState.sortDirection = "asc";
+        searchState.resultPage = 1;
+        searchState.scopeKey = "";
+        loadSearchIndex(currentSearchDirectories());
+      });
+    }
 
     app.querySelectorAll("[data-dir]").forEach((button) => {
       button.addEventListener("click", () => {
@@ -565,7 +604,7 @@
 
     app.querySelectorAll("[data-result-limit]").forEach((control) => {
       control.addEventListener("change", () => {
-        searchState.resultLimit = control.value === "all" ? "all" : Number(control.value);
+        searchState.resultLimit = Math.min(maxResultPageSize, Math.max(1, Number(control.value) || 200));
         searchState.resultPage = 1;
         updateSearchResults();
       });
@@ -662,8 +701,11 @@
   }
 
   function resetSearchFilters() {
+    searchState.scopeKey = "";
     searchState.selectedSource = defaultSourceFilter;
     searchState.selectedMake = "";
+    searchState.availableMakes = [];
+    searchState.requiresMakeSelection = false;
     searchState.selectedModel = "";
     searchState.selectedYear = "";
     searchState.selectedConstruct = "";
@@ -686,7 +728,10 @@
     }
 
     const token = ++searchLoadToken;
-    const scopeKey = scopeDirectories.map((directory) => directory.name).join("|");
+    const usesConfiguredSources = Boolean(viewConfig.match_sources?.length);
+    const scopeKey = usesConfiguredSources
+      ? `configured:${searchState.selectedSource || "all"}:${searchState.selectedMake || "select-make"}`
+      : scopeDirectories.map((directory) => directory.name).join("|");
     if (searchState.scopeKey === scopeKey && (searchState.status === "ready" || searchState.status === "loading")) {
       updateSearchControls();
       updateSearchResults();
@@ -696,13 +741,15 @@
     searchState.records = [];
     searchState.columns = [];
     searchState.status = "loading";
-    searchState.message = "Loading records...";
+    searchState.message = searchState.selectedMake
+      ? `Loading ${searchState.selectedMake} records...`
+      : "Loading available makes...";
     updateSearchControls();
     updateSearchResults();
 
     try {
-      const indexes = viewConfig.match_sources?.length
-        ? await loadConfiguredMatchIndexes()
+      const indexes = usesConfiguredSources
+        ? await loadConfiguredMatchIndexes(searchState.selectedSource, searchState.selectedMake)
         : await Promise.all(scopeDirectories.map(loadDirectoryIndex));
 
       if (token !== searchLoadToken) {
@@ -719,7 +766,10 @@
           }
         });
       });
-      setSearchIndex(scopeKey, records, columns);
+      const emptyMessage = searchState.requiresMakeSelection
+        ? "请选择品牌；页面只会下载该品牌的匹配数据。"
+        : undefined;
+      setSearchIndex(scopeKey, records, columns, emptyMessage);
     } catch (error) {
       if (token !== searchLoadToken) {
         return;
@@ -742,7 +792,7 @@
     }
 
     const pages = await Promise.all(directory.files.map(async (file) => {
-      const response = await fetch(pagePath(directory, file), { cache: "no-store" });
+      const response = await fetch(pagePath(directory, file));
       if (!response.ok) {
         throw new Error(`Cannot load ${directory.name}/${file}`);
       }
@@ -793,12 +843,14 @@
     }, 120);
   }
 
-  function setSearchIndex(scopeKey, records, columns) {
+  function setSearchIndex(scopeKey, records, columns, emptyMessage) {
     searchState.scopeKey = scopeKey;
     searchState.records = records;
     searchState.columns = columns;
     searchState.status = "ready";
-    searchState.message = records.length ? `全量尺码数据：已索引 ${formatCount(records.length)} 条记录。` : "未读取到表格记录。";
+    searchState.message = records.length
+      ? `已按需索引 ${formatCount(records.length)} 条记录。`
+      : (emptyMessage || "未读取到表格记录。");
     ensureSizeFieldState();
     if (pageMode !== "charts") {
       render();
@@ -958,7 +1010,7 @@
 
     const metadata = { profile: "", inputPath: "", storeValue: "" };
     try {
-      const response = await fetch(`${config.basePath}${directory.name}/output_generation.log`, { cache: "no-store" });
+      const response = await fetch(`${config.basePath}${directory.name}/output_generation.log`);
       if (response.ok) {
         const log = await response.text();
         metadata.profile = (log.match(/Profile:\s*([^\r\n]+)/) || [])[1]?.trim() || "";
@@ -987,7 +1039,7 @@
       return tsvIndexes.get(path);
     }
 
-    const response = await fetch(path, { cache: "no-store" });
+    const response = await fetch(path);
     if (!response.ok) {
       throw new Error(`Cannot load ${path}`);
     }
@@ -1053,7 +1105,7 @@
     const ready = searchState.status === "ready";
     const makeRecords = queryFilteredRecords();
     const sourceRecords = makeRecords.filter((record) => !searchState.selectedSource || sourceFilterValue(record) === searchState.selectedSource);
-    const modelRecords = sourceRecords.filter((record) => !searchState.selectedMake || record.make === searchState.selectedMake);
+    const modelRecords = sourceRecords.filter((record) => !searchState.selectedMake || sameText(record.make, searchState.selectedMake));
     const yearRecords = modelRecords.filter((record) => !searchState.selectedModel || record.model === searchState.selectedModel);
     const constructRecords = yearRecords.filter((record) => !searchState.selectedYear || record.years.includes(Number(searchState.selectedYear)));
     const cabRecords = constructRecords.filter((record) => !searchState.selectedConstruct || filterAtoms(record, "construct").includes(searchState.selectedConstruct));
@@ -1115,7 +1167,7 @@
 
   function getSearchMatches() {
     return queryFilteredRecords().filter((record) => {
-      if (searchState.selectedMake && record.make !== searchState.selectedMake) {
+      if (searchState.selectedMake && !sameText(record.make, searchState.selectedMake)) {
         return false;
       }
       if (searchState.selectedSource && sourceFilterValue(record) !== searchState.selectedSource) {
@@ -1153,27 +1205,113 @@
     });
   }
 
-  async function loadConfiguredMatchIndexes() {
+  async function loadConfiguredMatchManifest() {
     const path = viewConfig.excel_source?.match_data_path || defaultViewConfig.excel_source.match_data_path;
-    const response = await fetch(path, { cache: "no-store" });
-    if (!response.ok) {
-      throw new Error(`Cannot load ${path}`);
+    if (!configuredMatchManifestPromise) {
+      configuredMatchManifestPromise = fetch(path, { cache: "no-cache" }).then(async (response) => {
+        if (!response.ok) {
+          throw new Error(`Cannot load ${path}`);
+        }
+        return { path, payload: await response.json() };
+      }).catch((error) => {
+        configuredMatchManifestPromise = null;
+        throw error;
+      });
     }
-    const payload = await response.json();
+    return configuredMatchManifestPromise;
+  }
+
+  function resolveManifestDataPath(manifestPath, recordsPath) {
+    return new URL(recordsPath, new URL(manifestPath, document.baseURI)).href;
+  }
+
+  async function loadConfiguredMatchSource(manifestPath, payload, source, configured, makeGroup) {
+    const shard = makeGroup || source;
+    const cacheKey = `${manifestPath}|${source.name}|${shard.records_path || "inline"}`;
+    if (!configuredMatchIndexPromises.has(cacheKey)) {
+      const promise = (async () => {
+        let sourcePayload = shard;
+        if (shard.records_path) {
+          const recordsPath = resolveManifestDataPath(manifestPath, shard.records_path);
+          const response = await fetch(recordsPath);
+          if (!response.ok) {
+            throw new Error(`Cannot load ${recordsPath}`);
+          }
+          sourcePayload = await response.json();
+        }
+
+        const sourceName = sourcePayload.name || source.name;
+        if (sourceName !== source.name) {
+          throw new Error(`Configured source mismatch: expected ${source.name}, received ${sourceName}`);
+        }
+        if (makeGroup && cleanField(sourcePayload.make) !== cleanField(makeGroup.make)) {
+          throw new Error(`Configured make mismatch: expected ${makeGroup.make}, received ${sourcePayload.make}`);
+        }
+        const columns = csvList(configured.columns).length
+          ? csvList(configured.columns)
+          : (sourcePayload.columns || source.columns || payload.columns || []);
+        const sourceRecords = sourcePayload.records || source.records || [];
+        if (shard.record_count !== undefined && Number(shard.record_count) !== sourceRecords.length) {
+          throw new Error(`Record count mismatch for ${source.name}${makeGroup ? ` / ${makeGroup.make}` : ""}`);
+        }
+        const records = sourceRecords.map((record) => ({
+          ...record,
+          title: record.title || [record.make, record.model].filter(Boolean).join(" "),
+          description: record.description || "",
+          searchText: record.searchText || Object.values(record.values || {}).join(" "),
+          directory: source.name,
+          source: source.label || configured.label || source.name,
+          sourceTags: [String(source.name || "").toLowerCase()],
+          file: record.file || ""
+        }));
+        return { records, columns };
+      })().catch((error) => {
+        configuredMatchIndexPromises.delete(cacheKey);
+        throw error;
+      });
+      configuredMatchIndexPromises.set(cacheKey, promise);
+    }
+    return configuredMatchIndexPromises.get(cacheKey);
+  }
+
+  async function loadConfiguredMatchIndexes(selectedSource, selectedMake) {
+    const { path, payload } = await loadConfiguredMatchManifest();
     const configuredSources = viewConfig.match_sources || [];
     const configuredNames = configuredSources.map((source) => source.name);
-    const sources = (payload.sources || []).filter((source) => !configuredNames.length || configuredNames.includes(source.name));
-    return sources.map((source) => {
-      const configured = configuredSources.find((item) => item.name === source.name) || {};
-      const columns = csvList(configured.columns).length ? csvList(configured.columns) : (source.columns || payload.columns || []);
-      const records = (source.records || []).map((record) => ({
-        ...record,
-        directory: source.name,
-        source: source.label || configured.label || source.name,
-        sourceTags: [String(source.name || "").toLowerCase()]
+    const sources = (payload.sources || []).filter((source) => (
+      (!configuredNames.length || configuredNames.includes(source.name))
+      && (!selectedSource || source.name === selectedSource)
+    ));
+
+    const usesMakeGroups = sources.length > 0 && sources.every((source) => Array.isArray(source.make_groups));
+    if (usesMakeGroups) {
+      searchState.availableMakes = uniqueInOrder(
+        sources.flatMap((source) => source.make_groups.map((group) => cleanField(group.make)).filter(Boolean))
+      ).sort((left, right) => left.localeCompare(right));
+      searchState.requiresMakeSelection = !selectedMake;
+      if (!selectedMake) {
+        return sources.map((source) => {
+          const configured = configuredSources.find((item) => item.name === source.name) || {};
+          const columns = csvList(configured.columns).length
+            ? csvList(configured.columns)
+            : (source.columns || payload.columns || []);
+          return { records: [], columns };
+        });
+      }
+
+      return Promise.all(sources.flatMap((source) => {
+        const configured = configuredSources.find((item) => item.name === source.name) || {};
+        return source.make_groups
+          .filter((group) => cleanField(group.make) === cleanField(selectedMake))
+          .map((group) => loadConfiguredMatchSource(path, payload, source, configured, group));
       }));
-      return { records, columns };
-    });
+    }
+
+    searchState.requiresMakeSelection = false;
+    return Promise.all(sources.map((source) => {
+      const configured = configuredSources.find((item) => item.name === source.name) || {};
+      return loadConfiguredMatchSource(path, payload, source, configured);
+    }));
   }
 
   function queryFilteredRecords() {
@@ -1239,7 +1377,6 @@
           <span>显示数</span>
           <select class="search-select result-limit-select" data-result-limit>
             ${[200, 500].map((value) => `<option value="${value}"${searchState.resultLimit === value ? " selected" : ""}>${value}</option>`).join("")}
-            <option value="all"${searchState.resultLimit === "all" ? " selected" : ""}>全部</option>
           </select>
         </label>
       </div>
@@ -1247,10 +1384,7 @@
   }
 
   function pageSizeFor(totalCount) {
-    if (searchState.resultLimit === "all") {
-      return Math.max(1, totalCount);
-    }
-    return Math.max(1, Number(searchState.resultLimit) || 200);
+    return Math.min(maxResultPageSize, Math.max(1, Number(searchState.resultLimit) || 200), Math.max(1, totalCount));
   }
 
   function resultColumns(records) {
@@ -1440,12 +1574,18 @@
       if (chip.dataset.bound === "true") return;
       chip.dataset.bound = "true";
       chip.addEventListener("click", () => {
+        const primaryKey = chip.dataset.filterChipKind === "primary" ? chip.dataset.filterChipKey : "";
         if (chip.dataset.filterChipKind === "column") {
           delete searchState.columnFilters[chip.dataset.filterChipKey];
         } else {
           clearPrimaryFilter(chip.dataset.filterChipKey);
         }
         searchState.resultPage = 1;
+        if ((primaryKey === "source" || primaryKey === "make") && viewConfig.match_sources?.length) {
+          searchState.scopeKey = "";
+          loadSearchIndex(currentSearchDirectories());
+          return;
+        }
         updateSearchControls();
         updateSearchResults();
       });
@@ -1555,7 +1695,7 @@
       if (control.dataset.bound === "true") return;
       control.dataset.bound = "true";
       control.addEventListener("change", () => {
-        searchState.resultLimit = control.value === "all" ? "all" : Number(control.value);
+        searchState.resultLimit = Math.min(maxResultPageSize, Math.max(1, Number(control.value) || 200));
         searchState.resultPage = 1;
         updateSearchResults();
       });
@@ -2085,7 +2225,7 @@
       return;
     }
     try {
-      const response = await fetch(config.viewConfigPath, { cache: "no-store" });
+      const response = await fetch(config.viewConfigPath, { cache: "no-cache" });
       if (response.ok) {
         viewConfig = mergeViewConfig(defaultViewConfig, parseSizeViewYaml(await response.text()));
       }
@@ -2182,7 +2322,7 @@
     const path = viewConfig.size_reference?.data_path || config.sizeRefPath;
     if (!path) return;
     try {
-      const response = await fetch(path, { cache: "no-store" });
+      const response = await fetch(path, { cache: "no-cache" });
       if (!response.ok) return;
       const text = await response.text();
       const rows = path.endsWith(".json") ? (JSON.parse(text).rows || []) : parseTsv(text);
