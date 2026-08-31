@@ -47,15 +47,18 @@
   const tsvIndexes = new Map();
   const configuredMatchIndexPromises = new Map();
   let configuredMatchManifestPromise = null;
+  let configuredMatchAllIndexesPromise = null;
+  let configuredMatchApplicationIndex = null;
   const sizeReferenceIndex = new Map();
   const sizeReferenceOrder = new Map();
   const defaultSourceFilter = "ALL";
+  const initialSearchQuery = initialQuery();
   const searchState = {
     scopeKey: "",
     records: [],
     columns: [],
-    query: initialQuery(),
-    selectedSource: defaultSourceFilter,
+    query: initialSearchQuery,
+    selectedSource: initialSearchQuery.trim() ? "" : defaultSourceFilter,
     selectedMake: "",
     selectedModel: "",
     selectedYear: "",
@@ -67,7 +70,8 @@
     columnWidths: {},
     visibleColumns: null,
     fieldOrder: [],
-    dimensionUnit: "mm",
+    dimensionUnit: "cm",
+    resultView: "table",
     tableFontSize: "md",
     resultLimit: 200,
     resultPage: 1,
@@ -76,10 +80,15 @@
     status: "idle",
     message: "",
     availableMakes: [],
-    requiresMakeSelection: false
+    requiresMakeSelection: false,
+    cacheStatus: "idle",
+    cacheLoaded: 0,
+    cacheTotal: 0,
+    cacheRecordCount: 0
   };
   const maxResultPageSize = 500;
   let searchLoadToken = 0;
+  let globalSearchTimer = 0;
   let frameSearchTimer = 0;
   let headerFilterCloseTimer = 0;
 
@@ -186,15 +195,9 @@
     const sources = uniqueInOrder([...configuredSources, ...loadedSources]);
     return `
       <ol class="chart-outline-list source-outline-list">
-        <li>
-          <button class="chart-outline-node source-outline-node${searchState.selectedSource ? "" : " is-active"}" type="button" data-sidebar-source="">
-            <span class="chart-outline-dot"></span>
-            <span>全部</span>
-          </button>
-        </li>
         ${sources.map((source) => `
           <li>
-            <button class="chart-outline-node source-outline-node${searchState.selectedSource === source ? " is-active" : ""}" type="button" data-sidebar-source="${escapeHtml(source)}">
+            <button class="chart-outline-node source-outline-node${searchState.selectedSource === source ? " is-active" : ""}" type="button" data-sidebar-source="${escapeHtml(source)}" aria-pressed="${searchState.selectedSource === source ? "true" : "false"}">
               <span class="chart-outline-dot"></span>
               <span>${escapeHtml(sourceLabel(source))}</span>
             </button>
@@ -268,15 +271,23 @@
           </div>
           <div class="lazy-load-scope">
             <label>
-              <span>MAKE · 按需加载</span>
+              <span>MAKE</span>
               <select class="search-select" data-lazy-make ${searchState.status === "loading" || !searchState.availableMakes.length ? "disabled" : ""}>
                 <option value="">请选择品牌</option>
                 ${searchState.availableMakes.map((make) => `<option value="${escapeHtml(make)}"${searchState.selectedMake === make ? " selected" : ""}>${escapeHtml(make)}</option>`).join("")}
               </select>
             </label>
-            <p>只下载所选品牌的数据；切换来源或品牌时复用已缓存分片。</p>
+            <p class="background-cache-status" data-cache-status data-state="${escapeHtml(searchState.cacheStatus)}" role="status" aria-live="polite">${escapeHtml(backgroundCacheStatusText())}</p>
           </div>
-          <div class="search-summary" role="status"></div>
+          <div class="search-result-toolbar">
+            <div class="search-summary" role="status"></div>
+            <div class="result-view-toggle" role="group" aria-label="结果视图">
+              ${[
+                ["table", "表格"],
+                ["outline", "大纲"]
+              ].map(([value, label]) => `<button type="button" data-result-view="${value}" class="${searchState.resultView === value ? "is-active" : ""}" aria-pressed="${searchState.resultView === value ? "true" : "false"}">${label}</button>`).join("")}
+            </div>
+          </div>
           <div class="active-filter-chips" aria-label="Active filters"></div>
           <div class="search-results"></div>
         </section>
@@ -526,9 +537,14 @@
       return;
     }
     globalInput.addEventListener("input", () => {
+      window.clearTimeout(globalSearchTimer);
       searchState.query = globalInput.value;
       resetSearchFilters();
-      loadSearchIndex(currentSearchDirectories());
+      updateSourceOutlineState();
+      searchLoadToken += 1;
+      globalSearchTimer = window.setTimeout(() => {
+        loadSearchIndex(currentSearchDirectories());
+      }, 180);
     });
 
     app.querySelectorAll("[data-search-field]").forEach((select) => {
@@ -625,7 +641,7 @@
 
     app.querySelectorAll("[data-size-unit]").forEach((button) => {
       button.addEventListener("click", () => {
-        const nextUnit = button.dataset.sizeUnit || "mm";
+        const nextUnit = button.dataset.sizeUnit || "cm";
         if (nextUnit === searchState.dimensionUnit) return;
         searchState.dimensionUnit = nextUnit;
         Object.keys(searchState.columnFilters).forEach((key) => {
@@ -639,6 +655,20 @@
         searchState.resultPage = 1;
         ensureSizeFieldState();
         render();
+      });
+    });
+
+    app.querySelectorAll("[data-result-view]").forEach((button) => {
+      button.addEventListener("click", () => {
+        const nextView = button.dataset.resultView === "outline" ? "outline" : "table";
+        if (nextView === searchState.resultView) return;
+        searchState.resultView = nextView;
+        app.querySelectorAll("[data-result-view]").forEach((item) => {
+          const active = item.dataset.resultView === nextView;
+          item.classList.toggle("is-active", active);
+          item.setAttribute("aria-pressed", active ? "true" : "false");
+        });
+        updateSearchResults();
       });
     });
 
@@ -678,8 +708,10 @@
 
     const resetButton = app.querySelector(".search-reset");
     resetButton.addEventListener("click", () => {
+      window.clearTimeout(globalSearchTimer);
       searchState.query = "";
       resetSearchFilters();
+      updateSourceOutlineState();
       const globalInput = app.querySelector(".global-search-input");
       if (globalInput) {
         globalInput.value = "";
@@ -702,9 +734,8 @@
 
   function resetSearchFilters() {
     searchState.scopeKey = "";
-    searchState.selectedSource = defaultSourceFilter;
+    searchState.selectedSource = searchState.query.trim() ? "" : defaultSourceFilter;
     searchState.selectedMake = "";
-    searchState.availableMakes = [];
     searchState.requiresMakeSelection = false;
     searchState.selectedModel = "";
     searchState.selectedYear = "";
@@ -729,8 +760,11 @@
 
     const token = ++searchLoadToken;
     const usesConfiguredSources = Boolean(viewConfig.match_sources?.length);
+    const usesGlobalIndex = usesConfiguredSources && Boolean(searchState.query.trim());
     const scopeKey = usesConfiguredSources
-      ? `configured:${searchState.selectedSource || "all"}:${searchState.selectedMake || "select-make"}`
+      ? (usesGlobalIndex
+        ? "configured:global"
+        : `configured:${searchState.selectedSource}:${searchState.selectedMake || "default-make"}`)
       : scopeDirectories.map((directory) => directory.name).join("|");
     if (searchState.scopeKey === scopeKey && (searchState.status === "ready" || searchState.status === "loading")) {
       updateSearchControls();
@@ -741,15 +775,18 @@
     searchState.records = [];
     searchState.columns = [];
     searchState.status = "loading";
-    searchState.message = searchState.selectedMake
-      ? `Loading ${searchState.selectedMake} records...`
-      : "Loading available makes...";
+    searchState.message = usesGlobalIndex
+      ? "正在加载全部数据用于全局搜索..."
+      : (searchState.selectedMake ? `Loading ${searchState.selectedMake} records...` : "正在加载默认品牌...");
+    updateLazyMakeControl();
     updateSearchControls();
     updateSearchResults();
 
     try {
       const indexes = usesConfiguredSources
-        ? await loadConfiguredMatchIndexes(searchState.selectedSource, searchState.selectedMake)
+        ? (usesGlobalIndex
+          ? await loadAllConfiguredMatchIndexes()
+          : await loadConfiguredMatchIndexes(searchState.selectedSource, searchState.selectedMake))
         : await Promise.all(scopeDirectories.map(loadDirectoryIndex));
 
       if (token !== searchLoadToken) {
@@ -766,10 +803,13 @@
           }
         });
       });
-      const emptyMessage = searchState.requiresMakeSelection
-        ? "请选择品牌；页面只会下载该品牌的匹配数据。"
-        : undefined;
-      setSearchIndex(scopeKey, records, columns, emptyMessage);
+      const resolvedScopeKey = usesConfiguredSources && !usesGlobalIndex
+        ? `configured:${searchState.selectedSource}:${searchState.selectedMake || "default-make"}`
+        : scopeKey;
+      setSearchIndex(resolvedScopeKey, records, columns);
+      if (usesConfiguredSources && !usesGlobalIndex) {
+        cacheConfiguredMatchIndexesInBackground();
+      }
     } catch (error) {
       if (token !== searchLoadToken) {
         return;
@@ -853,7 +893,9 @@
       : (emptyMessage || "未读取到表格记录。");
     ensureSizeFieldState();
     if (pageMode !== "charts") {
-      render();
+      updateLazyMakeControl();
+      updateSearchControls();
+      updateSearchResults();
       return;
     }
     updateSearchControls();
@@ -1157,7 +1199,9 @@
       : `匹配结果：${formatCount(matches.length)} 条记录。`;
     updateActiveFilterChips();
     bindActiveFilterChips();
-    results.innerHTML = renderResultsTable(visibleMatches, matches.length, maxPage);
+    results.innerHTML = searchState.resultView === "outline"
+      ? renderResultsOutline(visibleMatches, matches.length, maxPage)
+      : renderResultsTable(visibleMatches, matches.length, maxPage);
     bindResultColumnResizers();
     bindSizeLinkedRows();
     bindSizeHeaderFilterPopovers();
@@ -1219,6 +1263,45 @@
       });
     }
     return configuredMatchManifestPromise;
+  }
+
+  function updateLazyMakeControl() {
+    const makeSelect = app.querySelector("[data-lazy-make]");
+    if (!makeSelect) return;
+    makeSelect.innerHTML = `
+      <option value="">请选择品牌</option>
+      ${searchState.availableMakes.map((make) => `<option value="${escapeHtml(make)}">${escapeHtml(make)}</option>`).join("")}
+    `;
+    makeSelect.value = searchState.selectedMake;
+    makeSelect.disabled = searchState.status === "loading" || !searchState.availableMakes.length;
+  }
+
+  function updateSourceOutlineState() {
+    app.querySelectorAll("[data-sidebar-source]").forEach((button) => {
+      const active = button.dataset.sidebarSource === searchState.selectedSource;
+      button.classList.toggle("is-active", active);
+      button.setAttribute("aria-pressed", active ? "true" : "false");
+    });
+  }
+
+  function backgroundCacheStatusText() {
+    if (searchState.cacheStatus === "ready") {
+      return `全部 JSON 加载成功 · 应用缓存已刷新 · ${formatCount(searchState.cacheTotal)} / ${formatCount(searchState.cacheTotal)} 个文件 · ${formatCount(searchState.cacheRecordCount)} 条记录`;
+    }
+    if (searchState.cacheStatus === "loading") {
+      return `后台缓存 JSON：${formatCount(searchState.cacheLoaded)} / ${formatCount(searchState.cacheTotal)} 个文件`;
+    }
+    if (searchState.cacheStatus === "error") {
+      return `后台缓存未完成：${formatCount(searchState.cacheLoaded)} / ${formatCount(searchState.cacheTotal)} 个文件，GLOBAL 搜索时将自动重试`;
+    }
+    return "后台缓存等待启动";
+  }
+
+  function updateBackgroundCacheStatus() {
+    const status = app.querySelector("[data-cache-status]");
+    if (!status) return;
+    status.dataset.state = searchState.cacheStatus;
+    status.textContent = backgroundCacheStatusText();
   }
 
   function resolveManifestDataPath(manifestPath, recordsPath) {
@@ -1288,21 +1371,14 @@
       searchState.availableMakes = uniqueInOrder(
         sources.flatMap((source) => source.make_groups.map((group) => cleanField(group.make)).filter(Boolean))
       ).sort((left, right) => left.localeCompare(right));
-      searchState.requiresMakeSelection = !selectedMake;
-      if (!selectedMake) {
-        return sources.map((source) => {
-          const configured = configuredSources.find((item) => item.name === source.name) || {};
-          const columns = csvList(configured.columns).length
-            ? csvList(configured.columns)
-            : (source.columns || payload.columns || []);
-          return { records: [], columns };
-        });
-      }
+      const resolvedMake = selectedMake || searchState.availableMakes[0] || "";
+      searchState.selectedMake = resolvedMake;
+      searchState.requiresMakeSelection = false;
 
       return Promise.all(sources.flatMap((source) => {
         const configured = configuredSources.find((item) => item.name === source.name) || {};
         return source.make_groups
-          .filter((group) => cleanField(group.make) === cleanField(selectedMake))
+          .filter((group) => cleanField(group.make) === cleanField(resolvedMake))
           .map((group) => loadConfiguredMatchSource(path, payload, source, configured, group));
       }));
     }
@@ -1312,6 +1388,76 @@
       const configured = configuredSources.find((item) => item.name === source.name) || {};
       return loadConfiguredMatchSource(path, payload, source, configured);
     }));
+  }
+
+  function cacheConfiguredMatchIndexesInBackground() {
+    window.setTimeout(() => {
+      loadAllConfiguredMatchIndexes().catch(() => {
+        // The selected brand remains usable; the visible cache state offers a later retry.
+      });
+    }, 0);
+  }
+
+  async function loadAllConfiguredMatchIndexes() {
+    if (!configuredMatchAllIndexesPromise) {
+      configuredMatchAllIndexesPromise = (async () => {
+        const { path, payload } = await loadConfiguredMatchManifest();
+        const configuredSources = viewConfig.match_sources || [];
+        const configuredNames = configuredSources.map((source) => source.name);
+        const sources = (payload.sources || []).filter((source) => (
+          !configuredNames.length || configuredNames.includes(source.name)
+        ));
+
+        searchState.availableMakes = uniqueInOrder(
+          sources.flatMap((source) => (source.make_groups || []).map((group) => cleanField(group.make)).filter(Boolean))
+        ).sort((left, right) => left.localeCompare(right));
+
+        const shardPromises = sources.flatMap((source) => {
+          const configured = configuredSources.find((item) => item.name === source.name) || {};
+          if (Array.isArray(source.make_groups)) {
+            return source.make_groups.map((group) => loadConfiguredMatchSource(path, payload, source, configured, group));
+          }
+          return [loadConfiguredMatchSource(path, payload, source, configured)];
+        });
+        searchState.cacheStatus = "loading";
+        searchState.cacheLoaded = 0;
+        searchState.cacheTotal = shardPromises.length;
+        searchState.cacheRecordCount = 0;
+        updateBackgroundCacheStatus();
+
+        const indexes = await Promise.all(shardPromises.map(async (promise) => {
+          const index = await promise;
+          searchState.cacheLoaded += 1;
+          searchState.cacheRecordCount += index.records.length;
+          updateBackgroundCacheStatus();
+          return index;
+        }));
+        configuredMatchApplicationIndex = combineSearchIndexes(indexes);
+        searchState.cacheStatus = "ready";
+        updateLazyMakeControl();
+        updateBackgroundCacheStatus();
+        return [configuredMatchApplicationIndex];
+      })().catch((error) => {
+        configuredMatchAllIndexesPromise = null;
+        configuredMatchApplicationIndex = null;
+        searchState.cacheStatus = "error";
+        updateBackgroundCacheStatus();
+        throw error;
+      });
+    }
+    return configuredMatchAllIndexesPromise;
+  }
+
+  function combineSearchIndexes(indexes) {
+    const records = [];
+    const columns = [];
+    indexes.forEach((index) => {
+      records.push(...index.records);
+      index.columns.forEach((column) => {
+        if (column && !columns.includes(column)) columns.push(column);
+      });
+    });
+    return { records, columns };
   }
 
   function queryFilteredRecords() {
@@ -1371,6 +1517,123 @@
       </div>
       <div class="result-limit-bar">
         <span>第 ${formatCount(searchState.resultPage)} / ${formatCount(maxPage)} 页 · 显示 ${formatCount(records.length)} / ${formatCount(totalCount)}</span>
+        <button class="result-page-button" type="button" data-result-page="prev" data-max-page="${maxPage}" ${searchState.resultPage <= 1 ? "disabled" : ""}>上一页</button>
+        <button class="result-page-button" type="button" data-result-page="next" data-max-page="${maxPage}" ${searchState.resultPage >= maxPage ? "disabled" : ""}>下一页</button>
+        <label>
+          <span>显示数</span>
+          <select class="search-select result-limit-select" data-result-limit>
+            ${[200, 500].map((value) => `<option value="${value}"${searchState.resultLimit === value ? " selected" : ""}>${value}</option>`).join("")}
+          </select>
+        </label>
+      </div>
+    `;
+  }
+
+  function renderResultsOutline(records, totalCount, maxPage) {
+    if (!records.length) {
+      return '<div class="empty-results">No rows match the current selection.</div>';
+    }
+
+    const hierarchy = ["MODEL", "版本", "TYPE", "CAB", "BED", "YEAR"];
+    const dataColumns = [...activeDimensionColumns(), "长度余量", "SIZE"];
+    return `
+      <div class="results-outline-wrap">
+        <div class="results-outline table-font-${escapeHtml(searchState.tableFontSize)}">
+          <div class="outline-column-header">
+            <strong>MODEL / 版本 / TYPE / CAB / BED / YEAR</strong>
+            ${dataColumns.map((column) => `<span>${escapeHtml(column)}</span>`).join("")}
+          </div>
+          <div class="outline-tree" role="tree">
+            ${outlineLevelMarkup(records, hierarchy, dataColumns, 0, 0)}
+          </div>
+        </div>
+      </div>
+      ${resultPaginationMarkup(records.length, totalCount, maxPage)}
+    `;
+  }
+
+  function outlineLevelMarkup(records, hierarchy, dataColumns, depth, visualDepth) {
+    if (depth >= hierarchy.length) {
+      return records.map((record, index) => outlineDataRowMarkup(record, dataColumns, index, visualDepth)).join("");
+    }
+
+    const field = hierarchy[depth];
+    if (depth === hierarchy.length - 1) {
+      return records.map((record, index) => (
+        outlineDataRowMarkup(record, dataColumns, index, visualDepth, field)
+      )).join("");
+    }
+
+    const groups = new Map();
+    records.forEach((record) => {
+      const rawValue = resultColumnValue(record, field);
+      const value = cleanField(rawValue) || null;
+      if (!groups.has(value)) groups.set(value, []);
+      groups.get(value).push(record);
+    });
+
+    return Array.from(groups.entries()).map(([value, groupRecords]) => {
+      if (value === null) {
+        return outlineLevelMarkup(groupRecords, hierarchy, dataColumns, depth + 1, visualDepth);
+      }
+      const countMarkup = groupRecords.length > 1
+        ? `<em>${formatCount(groupRecords.length)} 条</em>`
+        : "";
+      return `
+        <details class="outline-group outline-level-${depth}${visualDepth === 0 ? " outline-root" : ""}" open style="--outline-depth: ${visualDepth}" role="treeitem">
+          <summary>
+            <span class="outline-branch" aria-hidden="true"></span>
+            <span class="outline-field-name">${escapeHtml(field)}</span>
+            <strong>${escapeHtml(value)}</strong>
+            ${countMarkup}
+          </summary>
+          <div class="outline-children" role="group">
+            ${outlineLevelMarkup(groupRecords, hierarchy, dataColumns, depth + 1, visualDepth + 1)}
+          </div>
+        </details>
+      `;
+    }).join("");
+  }
+
+  function outlineDataRowMarkup(record, dataColumns, index, visualDepth, leafField = "") {
+    const recordLabel = [record.make, sourceFilterValue(record)].filter(Boolean).join(" · ");
+    const leafValue = leafField ? cleanField(resultColumnValue(record, leafField)) : "";
+    const labelMarkup = leafValue
+      ? `
+        <span class="outline-leaf-field">${escapeHtml(leafField)}</span>
+        <strong>${escapeHtml(leafValue)}</strong>
+        ${recordLabel ? `<small>${escapeHtml(recordLabel)}</small>` : ""}
+      `
+      : `<i aria-hidden="true"></i><span>${escapeHtml(recordLabel || `记录 ${index + 1}`)}</span>`;
+    return `
+      <div class="outline-data-row" role="row" style="--outline-leaf-depth: ${visualDepth}">
+        <span class="outline-record-label">${labelMarkup}</span>
+        ${dataColumns.map((column) => outlineDataCellMarkup(record, column)).join("")}
+      </div>
+    `;
+  }
+
+  function outlineDataCellMarkup(record, column) {
+    const value = resultColumnValue(record, column);
+    if (isDimensionColumn(column)) {
+      return `<span class="outline-value outline-dimension"><strong>${escapeHtml(dimensionDisplay(column, value) || "-")}</strong></span>`;
+    }
+    if (isLengthMarginColumn(column)) {
+      return `<span class="outline-value outline-dimension" style="${escapeHtml(lengthMarginStyle(value))}"><strong>${escapeHtml(lengthMarginDisplay(value) || "-")}</strong></span>`;
+    }
+    if (isSizeColumn(column)) {
+      const ref = sizeReferenceFor(value);
+      const refAttr = ref ? ` data-size-ref="${escapeHtml(cleanField(value).toUpperCase())}"` : "";
+      const refClass = ref ? " size-cell-has-ref" : "";
+      return `<span class="outline-value outline-size${refClass}"${refAttr} style="--size-bg: ${sizeBackground(value)}; --size-fg: ${sizeTextColor()}"><strong>${escapeHtml(value || "NULL")}</strong></span>`;
+    }
+    return `<span class="outline-value"><strong>${escapeHtml(value || "-")}</strong></span>`;
+  }
+
+  function resultPaginationMarkup(visibleCount, totalCount, maxPage) {
+    return `
+      <div class="result-limit-bar">
+        <span>第 ${formatCount(searchState.resultPage)} / ${formatCount(maxPage)} 页 · 显示 ${formatCount(visibleCount)} / ${formatCount(totalCount)}</span>
         <button class="result-page-button" type="button" data-result-page="prev" data-max-page="${maxPage}" ${searchState.resultPage <= 1 ? "disabled" : ""}>上一页</button>
         <button class="result-page-button" type="button" data-result-page="next" data-max-page="${maxPage}" ${searchState.resultPage >= maxPage ? "disabled" : ""}>下一页</button>
         <label>
@@ -1594,7 +1857,7 @@
 
   function clearPrimaryFilter(key) {
     if (key === "source") {
-      searchState.selectedSource = "";
+      searchState.selectedSource = searchState.query.trim() ? "" : defaultSourceFilter;
       searchState.selectedMake = "";
       searchState.selectedModel = "";
       searchState.selectedYear = "";
@@ -1948,13 +2211,38 @@
 
   function sizeBackground(value) {
     const ref = sizeReferenceFor(value);
-    const colorKey = cleanField(ref?.["通用尺码"] || value).toUpperCase();
-    const family = ["A", "C", "H", "S"].includes(colorKey[0]) ? colorKey[0].toLowerCase() : "other";
-    return viewConfig.size_colors?.[family] || defaultViewConfig.size_colors[family];
+    const commonSize = cleanField(ref?.["通用尺码"]).toUpperCase();
+    const colorKey = commonSize || cleanField(value).toUpperCase();
+    const categoryFamilies = {
+      "三厢车": "a",
+      "跑车": "c",
+      "两厢车": "h",
+      "越野车": "s"
+    };
+    const keyedFamily = ["A", "C", "H", "S"].includes(colorKey[0]) ? colorKey[0].toLowerCase() : "";
+    const family = keyedFamily || categoryFamilies[cleanField(ref?.["分类"])] || "other";
+    const base = viewConfig.size_colors?.[family] || defaultViewConfig.size_colors[family];
+    const commonLevel = Number((commonSize.match(/\d+/) || [""])[0]);
+    const order = Number(ref?.["档位序号"]);
+    const level = Number.isFinite(commonLevel) && commonSize
+      ? commonLevel
+      : (Number.isFinite(order) ? order % 10 : 0);
+    return darkenHex(base, Math.min(0.34, Math.max(0, (level - 1) * 0.055)));
   }
 
   function sizeTextColor() {
     return viewConfig.size_colors?.text || defaultViewConfig.size_colors.text;
+  }
+
+  function darkenHex(hex, amount) {
+    const normalized = cleanField(hex).replace(/^#/, "");
+    if (!/^[0-9a-f]{6}$/i.test(normalized)) return hex;
+    const value = Number.parseInt(normalized, 16);
+    const ratio = 1 - Math.max(0, Math.min(1, amount));
+    const red = Math.round(((value >> 16) & 255) * ratio);
+    const green = Math.round(((value >> 8) & 255) * ratio);
+    const blue = Math.round((value & 255) * ratio);
+    return `rgb(${red}, ${green}, ${blue})`;
   }
 
   function lengthMarginStyle(value) {
