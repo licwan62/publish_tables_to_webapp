@@ -95,6 +95,31 @@ class MeasurementNormalizationTests(unittest.TestCase):
         self.assertEqual(records[0]["values"]["长度余量"], "279")
         self.assertFalse(records[1]["values"].get("长度余量"))
 
+    def test_auto_size_is_used_when_no_confirmed_size_column_exists(self) -> None:
+        [record] = normalize_match_rows(
+            "新分析0831",
+            [
+                {
+                    "MAKE": "Acura",
+                    "MODEL": "ADX",
+                    "自动尺码": "YL",
+                    "自动长度余量": "131",
+                    "销量合计": "40,266",
+                }
+            ],
+        )
+
+        self.assertEqual(record["size"], "YL")
+        self.assertEqual(record["values"]["SIZE"], "YL")
+        self.assertEqual(record["values"]["长度余量"], "131")
+        self.assertEqual(record["values"]["销量合计"], "40266")
+
+    def test_missing_sales_total_is_exported_as_an_empty_value(self) -> None:
+        [record] = normalize_match_rows("TM", [{"MAKE": "Ford", "MODEL": "F-150"}])
+
+        self.assertIn("销量合计", record["values"])
+        self.assertEqual(record["values"]["销量合计"], "")
+
     def test_size_reference_dimensions_are_exported_as_integer_mm(self) -> None:
         payload = normalize_size_reference(
             ["内部尺码", "长_in", "宽_in", "高_in"],

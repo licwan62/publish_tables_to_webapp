@@ -182,10 +182,11 @@ def normalize_size_reference(headers: list[str], rows: list[dict[str, str]]) -> 
 def normalize_match_rows(source: str, rows: list[dict[str, str]]) -> list[dict[str, Any]]:
     normalized = []
     for row in rows:
-        size = clean(row.get("确认尺码"))
+        size = clean(first_value(row, ("确认尺码", "最终尺码", "对应尺码", "自动尺码")))
         if not clean(row.get("MAKE")) and not clean(row.get("MODEL")):
             continue
         values = {key: value for key, value in row.items() if key not in LEGACY_DIMENSION_FIELDS}
+        values["销量合计"] = rounded_integer(row.get("销量合计"))
         for field in DIMENSION_ALIASES:
             value = dimension_mm(row, field)
             if value:
@@ -330,6 +331,11 @@ def write_match_payloads(path: Path, columns: list[str], sources: list[dict[str,
 def main() -> None:
     parser = argparse.ArgumentParser(description="Export frontend query JSON from an Excel workbook.")
     parser.add_argument("--xlsx-source", type=Path, help="Workbook to export. Defaults to excel_source.path in the YAML config.")
+    parser.add_argument(
+        "--skip-size-reference",
+        action="store_true",
+        help="Keep the existing size-reference JSON when the workbook only contains match sources.",
+    )
     args = parser.parse_args()
 
     config = parse_yaml_config(CONFIG_PATH)
@@ -337,13 +343,14 @@ def main() -> None:
     workbook_path = args.xlsx_source.resolve() if args.xlsx_source else ROOT / source_config["path"]
     workbook = openpyxl.load_workbook(workbook_path, read_only=True, data_only=True)
 
-    reference_config = config["size_reference"]
-    ref_headers, ref_rows = worksheet_rows(
-        workbook,
-        reference_config["sheet"],
-        int(reference_config.get("header_row", "2")),
-    )
-    write_json(ROOT / reference_config["data_path"], normalize_size_reference(ref_headers, ref_rows))
+    if not args.skip_size_reference:
+        reference_config = config["size_reference"]
+        ref_headers, ref_rows = worksheet_rows(
+            workbook,
+            reference_config["sheet"],
+            int(reference_config.get("header_row", "2")),
+        )
+        write_json(ROOT / reference_config["data_path"], normalize_size_reference(ref_headers, ref_rows))
 
     match_sources: list[dict[str, Any]] = []
     all_columns: list[str] = []

@@ -13,17 +13,17 @@ match_sources:
     label: ALL尺码匹配表
     sheet: ALL尺码匹配
     header_row: 1
-    columns: MODEL,版本,YEAR,TYPE,CAB,BED,L-MM,W-MM,H-MM,长度余量,SIZE
+    columns: MODEL,版本,YEAR,TYPE,CAB,BED,销量合计,L-MM,W-MM,H-MM,长度余量,SIZE
   - name: TM
     label: TM尺码匹配表
     sheet: TM尺码匹配
     header_row: 1
-    columns: MODEL,版本,YEAR,TYPE,CAB,BED,L-MM,W-MM,H-MM,长度余量,SIZE
+    columns: MODEL,版本,YEAR,TYPE,CAB,BED,销量合计,L-MM,W-MM,H-MM,长度余量,SIZE
   - name: HNT
     label: HNT尺码匹配表
     sheet: HNT尺码匹配
     header_row: 1
-    columns: MODEL,版本,YEAR,TYPE,CAB,BED,L-MM,W-MM,H-MM,长度余量,SIZE
+    columns: MODEL,版本,YEAR,TYPE,CAB,BED,销量合计,L-MM,W-MM,H-MM,长度余量,SIZE
 filters:
   construct:
     label: 结构
